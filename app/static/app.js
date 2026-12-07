@@ -385,56 +385,109 @@ async function selectJob(id) {
 }
 
 // ---------------------------------------------------------------------------
-// 一致性核对
+// 一致性核对（单快照结论：pass / not_taken_over / retry / diff）
 // ---------------------------------------------------------------------------
 
-const CHECK_LABELS = {
-  parent_count: "父表 heartbeat 总行数",
-  partition_sum: "当前各子分区行数合计",
-  parent_equals_partition_sum: "父表行数 = 分区合计（无重复/丢失）",
-  duplicate_ids_in_parent: "父表中重复 id 组数（应为 0）",
-  old_partition_attached_now: "原月分区此刻仍挂在父表（切换后应为 false）",
-  old_table_exists_detached: "原月分区脱钩表仍保留",
-  old_table_rows: "脱钩原表行数",
-  missing_in_front: "原表前段区间中未迁入前段的行数（应为 0）",
-  missing_in_back: "原表后段区间中未迁入后段的行数（应为 0）",
-  front_bound_violations: "前段越界行数（应为 0）",
-  back_bound_violations: "后段越界行数（应为 0）",
-  cut_exact_rows_in_back: "恰好等于切点 00:00Z 且落在后段的行数（应 > 0）",
-  cut_exact_rows_in_front: "恰好等于切点却落在前段的行数（应为 0）",
-  front_rows_now: "前段当前行数",
-  back_rows_now: "后段当前行数",
+const OUTCOME_META = {
+  pass: {
+    cls: "verify-pass",
+    title: "✅ 核对通过：原表已脱钩、两段均已挂接，全部检查取自同一份数据库快照",
+  },
+  not_taken_over: {
+    cls: "verify-pending",
+    title: "🕓 尚未接管：原月分区仍挂接、两段尚未挂接；请在切换完成后重新核对",
+  },
+  retry: {
+    cls: "verify-retry",
+    title: "🔁 需要重查：核对时点碰上切换或锁竞争，本次快照不可用（未阻塞切换），请稍后重查",
+  },
+  diff: {
+    cls: "verify-diff",
+    title: "⚠️ 发现实际差异：两段接管关系或数据内容与预期不符，请展开失败项核对",
+  },
 };
+
+const CHECK_STATUS_META = {
+  pass: ["chk-pass", "通过"],
+  fail: ["chk-fail", "差异"],
+  info: ["chk-info", "信息"],
+};
+
+function renderCheckValue(v) {
+  if (v === null || v === undefined) return "—";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "object") return esc(JSON.stringify(v));
+  return esc(String(v));
+}
+
+function renderSamples(samples) {
+  if (!Array.isArray(samples) || !samples.length) return "";
+  const items = samples.map((s) =>
+    `id=${esc(s.id)}${s.received_at ? ` @ ${esc(fmtUtc(s.received_at))}` : ""}` +
+    `${s.occurrences ? ` ×${esc(s.occurrences)}` : ""}`).join("；");
+  return `<div class="chk-samples">样本（最多 5 条）：${items}</div>`;
+}
+
+function renderVerify(r) {
+  const box = $("verifyBox");
+  const meta = OUTCOME_META[r.outcome] || OUTCOME_META.diff;
+
+  let head = `<div class="verify-head ${meta.cls}">
+      <div class="verify-title">${esc(meta.title)}</div>
+      <div class="verify-summary">${esc(r.summary || "")}</div>`;
+  if (r.snapshot) {
+    head += `<div class="verify-snap">快照事务 ${esc(r.snapshot.xid)} · 取样于 ${esc(fmtUtc(r.snapshot.taken_at))} · ` +
+      `${esc(r.snapshot.isolation_level)} · lock_timeout=${esc(r.snapshot.lock_timeout)} · ` +
+      `statement_timeout=${esc(r.snapshot.statement_timeout)}（任务状态/挂接关系/计数/缺行同源）</div>`;
+  }
+  if (r.retry) {
+    head += `<div class="verify-snap">原因：${esc(r.retry.sqlstate || "")} ${esc(r.retry.reason || "")}</div>`;
+  }
+  head += `</div>`;
+
+  const entries = Object.entries(r.checks || {});
+  let body;
+  if (!entries.length) {
+    body = `<div class="verify-empty">本次核对没有可用的检查项，请稍后重查。</div>`;
+  } else {
+    const rows = entries.map(([k, c]) => {
+      const [cls, label] = CHECK_STATUS_META[c.status] || CHECK_STATUS_META.info;
+      return `<tr class="${c.status === "fail" ? "row-fail" : ""}">
+        <td>${esc(c.label || k)}<div class="muted">${esc(k)}</div></td>
+        <td style="white-space:nowrap"><span class="chk-badge ${cls}">${label}</span></td>
+        <td class="mono" style="text-align:right">${renderCheckValue(c.value)}</td>
+        <td class="muted">${c.detail ? esc(c.detail) : ""}${renderSamples(c.samples)}</td>
+      </tr>`;
+    }).join("");
+    body = `<div class="table-wrap"><table class="data-table compact verify-table">
+      <thead><tr><th>检查项</th><th>结论</th><th style="text-align:right">值</th><th>说明 / 样本</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+  }
+
+  const retryBtn = r.outcome === "retry"
+    ? `<div class="actions"><button class="btn btn-warn btn-sm" id="btnVerifyRetry" type="button">重新核对</button></div>` : "";
+
+  box.innerHTML = head + body + retryBtn;
+  const btn = $("btnVerifyRetry");
+  if (btn) btn.addEventListener("click", runVerify);
+}
 
 async function runVerify() {
   if (!state.currentJobId) return;
   const box = $("verifyBox");
   box.hidden = false;
-  box.innerHTML = `<table><tbody><tr><td>核对中…</td></tr></tbody></table>`;
+  box.innerHTML = `<div class="verify-empty">核对中：正在建立只读快照（不阻塞写入与切换）…</div>`;
   try {
     const r = await api(`/api/jobs/${state.currentJobId}/verify`);
-    const rows = Object.entries(r.checks).map(([k, v]) => {
-      let cell;
-      if (typeof v === "boolean") cell = v ? `<span class="pass">是 ✓</span>` : `<span class="fail">否 ✗</span>`;
-      else cell = esc(String(v));
-      const bad =
-        (k === "parent_equals_partition_sum" && v !== true) ||
-        (k === "duplicate_ids_in_parent" && v !== 0) ||
-        (k === "missing_in_front" && v !== 0) ||
-        (k === "missing_in_back" && v !== 0) ||
-        (k === "front_bound_violations" && v !== 0) ||
-        (k === "back_bound_violations" && v !== 0) ||
-        (k === "cut_exact_rows_in_front" && v !== 0) ||
-        (k === "old_partition_attached_now" && r.job.status === "switched" && v !== false);
-      return `<tr><td>${esc(CHECK_LABELS[k] || k)}</td><td style="text-align:right">${cell}${bad ? ' <span class="fail">✗</span>' : ""}</td></tr>`;
-    }).join("");
-    box.innerHTML = `<table><thead><tr><th>核对项</th><th style="text-align:right">结果</th></tr></thead><tbody>${rows}</tbody></table>
-      <div style="padding:8px 12px;font-weight:700" class="${r.ok ? "pass" : "fail"}">
-      ${r.ok ? "✅ 全部关键不变量通过：每条已提交心跳在父表恰好一条，边界正确，补拷完整。"
-              : "⚠️ 存在未通过项，请查看上表。"}</div>`;
-    activity(`任务 #${r.job.id} 一致性核对：${r.ok ? "通过" : "有未通过项"}`, r.ok ? "ok" : "err");
+    renderVerify(r);
+    const label = {
+      pass: "通过", not_taken_over: "尚未接管", retry: "需要重查", diff: "发现差异",
+    }[r.outcome] || r.outcome;
+    activity(`任务 #${state.currentJobId} 一致性核对：${label}（${r.checks ? Object.keys(r.checks).length : 0} 项，同一快照）`,
+      r.outcome === "pass" ? "ok" : (r.outcome === "diff" ? "err" : ""));
   } catch (e) {
-    box.innerHTML = `<div style="padding:10px;color:var(--err)">核对失败：${esc(e.message)}</div>`;
+    box.innerHTML = `<div class="verify-head verify-retry"><div class="verify-title">核对请求失败</div>
+      <div class="verify-summary">${esc(e.message)}</div></div>`;
   }
 }
 

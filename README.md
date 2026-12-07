@@ -45,8 +45,19 @@ docker compose up --build
    锁（阻塞写入、不阻塞查询）→ 反连接**只补拷尚未迁入的行** → `DETACH` 原月分区 →
    `ATTACH` 前段/后段 → 提交。成功框显示**切换补拷行数（前段 3 / 后段 3，
    若在失败后还追加过则相应增加）**。
-7. 点「运行一致性核对」，页面逐项展示：父表行数=分区合计、父表无重复 id、
-   原表无遗漏行、两段无越界、切点整点行全部在后段、原分区已脱钩。
+7. 点「运行一致性核对」，核对面板基于**同一份数据库快照**（独立短连接 +
+   `REPEATABLE READ READ ONLY`）逐项给出结论，并明确区分四种状态：
+   - 🟢 **核对通过（pass）**：原月分区已脱钩、前/后两段均按正确边界挂接，
+     且快照内父表行数=分区合计、无重复 id、无缺行/越界；
+   - 🟡 **尚未接管（not_taken_over）**：原表仍挂接、两段尚未挂接（复制完成但
+     还没切换时核对只会得到这个结论，**不会再误报通过**）；
+   - 🔵 **需要重查（retry）**：核对时点正好碰上切换/锁竞争，本次快照不可用，
+     核对在 3s `lock_timeout` 内主动放弃，**不会把切换堵到锁超时**，稍后重查即可；
+   - 🔴 **发现实际差异（diff）**：已接管但存在真实缺行/越界/计数或挂接关系错误，
+     面板高亮失败项并给出缺行 id 样本。
+   切点整 `00:00Z` 的心跳数**允许为零**（仅作信息项，不再要求 >0）。核对期间
+   可经父表照常追加，所有计数与缺行检查同源同一快照，不会再出现“父表与子分区
+   行数不符”的跨快照误报。
 8. 右侧分区表刷新为 `heartbeat_split_<job>_front / _back`（带角色标签与真实边界），
    「脱钩保留的原分区」列出完整保留的 `heartbeat_202606`（可用于回滚/核对/归档）。
    此后在「③」追加 2026-06-10 / 06-20 的心跳，会直接路由到前段/后段。
@@ -62,7 +73,7 @@ docker compose up --build
 | POST | `/api/split/jobs` | 创建任务 `{partition, cut_date}`（幂等复用同分区未完结任务） |
 | POST | `/api/split/jobs/{id}/copy` | 启动/重试复制（后台线程，批量 + `ON CONFLICT DO NOTHING`，可安全重试） |
 | POST | `/api/split/jobs/{id}/switch` | 切换 `{fault_inject: bool}`（后台单事务；故障注入触发真实 ATTACH 失败） |
-| GET | `/api/jobs/{id}/verify` | 切换后不变量核对 |
+| GET | `/api/jobs/{id}/verify` | 切换核对：单连接 RR 只读**单快照**，返回 `outcome`（`pass`/`not_taken_over`/`retry`/`diff`）、快照元数据与逐项检查（含缺行样本）；锁竞争快速返回 `retry` 不阻塞切换 |
 | POST | `/api/heartbeats` | 经父表追加，`RETURNING ... tableoid::regclass` 返回实际落位分区 |
 | GET | `/api/heartbeats` | 经父表查询（pile_id/pile_code/start/end/limit），每行带实际分区 |
 
@@ -93,6 +104,25 @@ docker compose up --build
 - **进程重启恢复**：应用启动时把残留的 `copying` 置 `copy_failed`、`switching`
   置 `switch_failed`（切换连接断开后 PG 已自动回滚事务，原分区必然还在），均可重试；
   启动还会等待初始化脚本建表完成（最多 90s），兼容 Compose 首启初始化竞态。
+- **核对取自同一份数据库快照（关键修复）**：`GET /api/jobs/{id}/verify` 使用独立
+  短连接，在第一条查询前 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`，
+  此后该事务内的**任务状态、系统目录挂接关系（`pg_inherits`/边界表达式）、父表与
+  各子分区精确 `count`、重复 id、缺行反连接、越界与切点探针**全部读到同一版本的
+  数据。因此核对期间业务照常追加也不会出现“父表行数与分区合计不符”这类跨快照
+  误报；同快照内两者天然相等，若不等则是真实差异（`diff`）。
+  - 只拿 `ACCESS SHARE`，不阻塞任何 `SELECT`/DML；并设置 3s `lock_timeout` 与 20s
+    `statement_timeout`，一旦碰上切换事务 `DETACH/ATTACH` 的 `ACCESS EXCLUSIVE`
+    或其他锁竞争，捕获 `55P03/57014/40001/40P01` 后快速返回 `outcome=retry`，
+    **绝不把切换阻塞到锁超时**。
+  - 通过结论 `pass` 要求同时满足：任务 `switched`、**原表已脱钩**、**前/后两段
+    均已挂接且边界正确**、计数自洽、无重复 id、无缺行/越界；仅“复制完成”而未
+    接管时只能得到 `not_taken_over`，修复了旧接口在该阶段误报通过的问题。
+  - 完整性在同一快照内由三方共同保证：`父表行数=已挂接分区合计`（总量）、
+    `missing_in_front/back`（脱钩原表的每一行都能在对应段表按 id 找到，带缺行
+    样本）、`*_rows_missing_in_parent`（段表每一行都能在父表找到，反向兜底）。
+    注意不拿段表行数与脱钩原表直接比对——切换后经父表的新增只进段表、不进已
+    脱钩原表，段行数天然可能更大。
+  - 切点整 `00:00Z` 心跳数允许为零：该计数始终是信息项，不再作为通过的必要条件。
 
 ## 目录结构
 
@@ -107,7 +137,9 @@ app/
   static/                   # 零依赖原生 JS 中文工作台（index.html / app.js / styles.css）
 db/init/01_schema.sql       # 父表+月分区+样例数据+split_job（容器首启自动执行，可重复执行）
 scripts/
-  selftest.py               # 83 项端到端断言（HTTP + 直连 PG 不变量）
+  selftest.py               # 91 项端到端断言（HTTP + 直连 PG 不变量，含单快照核对/并发追加/未接管态）
+  verify_hardening_test.py  # 核对加固专项：切点零心跳仍通过 + 锁竞争快速 retry 不阻塞切换（16 项）
+  verify_diff_test.py       # 核对 diff 专项：人为制造段表缺行 -> 报 diff 带样本 -> 补偿后恢复 pass（10 项）
   lock_check.py             # 父表 SRE 锁阻塞写入的可复现验证
   reset_local.sh / run_local.sh  # 免 Docker 本机自测辅助
 ```
@@ -128,6 +160,10 @@ DATABASE_URL=postgresql://hb:hbpass_demo@127.0.0.1:5432/heartbeat_demo \
   python3 scripts/selftest.py
 DATABASE_URL=postgresql://hb:hbpass_demo@127.0.0.1:5432/heartbeat_demo \
   python3 scripts/lock_check.py
+# 核对加固专项（会真实拆分当月分区 heartbeat_YYYYMM，需在干净库上单独运行）：
+BASE_URL=http://127.0.0.1:8000 \
+DATABASE_URL=postgresql://hb:hbpass_demo@127.0.0.1:5432/heartbeat_demo \
+  python3 scripts/verify_hardening_test.py
 ```
 
 **完全本机、免 Docker 的自测方式**（`scripts/reset_local.sh` 默认连本机

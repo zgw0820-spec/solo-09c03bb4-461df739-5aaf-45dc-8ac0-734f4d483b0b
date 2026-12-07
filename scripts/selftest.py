@@ -208,6 +208,21 @@ def main() -> int:
           job_cd.get("copied_front", 0) > 0 and job_cd.get("copied_back", 0) > 0,
           (job_cd.get("copied_front"), job_cd.get("copied_back")))
 
+    # 5b. 复制完成、尚未切换时核对：结论必须是“尚未接管”，不能给通过
+    st, vr_pre = http("GET", f"/api/jobs/{jid}/verify")
+    pre_chk = {k: v.get("value") for k, v in vr_pre.get("checks", {}).items()}
+    check("未切换时 verify.outcome == not_taken_over（旧缺陷会误报通过）",
+          st == 200 and vr_pre.get("outcome") == "not_taken_over"
+          and vr_pre.get("ok") is False,
+          {"outcome": vr_pre.get("outcome"), "ok": vr_pre.get("ok")})
+    check("未切换时核对显示原表仍挂接、两段未挂接",
+          pre_chk.get("old_partition_attached") is True
+          and pre_chk.get("front_attached") is False
+          and pre_chk.get("back_attached") is False, pre_chk)
+    check("未切换时核对快照内计数仍自洽（父表=分区合计、无重复 id）",
+          pre_chk.get("parent_count") == pre_chk.get("partition_sum")
+          and pre_chk.get("duplicate_ids_in_parent") == 0, pre_chk)
+
     # 6. 故障注入切换（错误边界 ATTACH，真实失败回滚）
     st, r = http("POST", f"/api/split/jobs/{jid}/switch", {"fault_inject": True})
     check("故障切换请求被接受 200", st == 200, (st, r))
@@ -250,10 +265,18 @@ def main() -> int:
     check("切换补拷后段恰为 4 行（3 条切点后追加 + 失败后 1 条）",
           int(job_ok.get("catch_back", -1)) == 4, job_ok.get("catch_back"))
 
-    # 8. 服务端一致性核对
+    # 8. 服务端一致性核对（全部检查取自同一份 RR 快照）
     st, vr = http("GET", f"/api/jobs/{jid}/verify")
     check("GET /api/jobs/{id}/verify 200", st == 200, vr)
-    chk = vr.get("checks", {})
+    chk = {k: v.get("value") for k, v in vr.get("checks", {}).items()}
+    chk_st = {k: v.get("status") for k, v in vr.get("checks", {}).items()}
+    check("核对快照元数据齐全（xid/隔离级别/lock_timeout）",
+          bool(vr.get("snapshot")) and vr["snapshot"].get("isolation_level") == "repeatable read"
+          and vr["snapshot"].get("lock_timeout") and vr["snapshot"].get("xid"),
+          vr.get("snapshot"))
+    check("切换后核对 outcome=pass 且 ok=true",
+          vr.get("outcome") == "pass" and vr.get("ok") is True,
+          {"outcome": vr.get("outcome"), "failed": vr.get("failed_checks")})
     for key, expected in [
         ("parent_equals_partition_sum", True),
         ("duplicate_ids_in_parent", 0),
@@ -263,14 +286,23 @@ def main() -> int:
         ("back_bound_violations", 0),
         ("cut_exact_rows_in_front", 0),
     ]:
-        check(f"verify.{key} == {expected}", chk.get(key) == expected,
-              {key: chk.get(key)})
-    check("verify.cut_exact_rows_in_back >= 5（4 种子探针 + 1 追加）",
-          int(chk.get("cut_exact_rows_in_back", 0)) >= 5,
+        check(f"verify.{key} == {expected}（状态={chk_st.get(key)}）",
+              chk.get(key) == expected and chk_st.get(key) == "pass",
+              {key: chk.get(key), "status": chk_st.get(key)})
+    check("verify.old_partition_attached=false 且检查通过（原表已脱钩）",
+          chk.get("old_partition_attached") is False and chk_st.get("old_partition_attached") == "pass",
+          chk.get("old_partition_attached"))
+    check("verify.front_attached/back_attached=true 且检查通过",
+          chk.get("front_attached") is True and chk.get("back_attached") is True
+          and chk_st.get("front_attached") == "pass" and chk_st.get("back_attached") == "pass",
+          {k: (chk.get(k), chk_st.get(k)) for k in ("front_attached", "back_attached")})
+    check("两段边界检查均通过（系统目录表达式与任务边界一致）",
+          chk_st.get("front_bounds_correct") == "pass"
+          and chk_st.get("back_bounds_correct") == "pass", chk_st)
+    check("切点整点行数为 info 项且允许为零（本样例 >=5）",
+          chk_st.get("cut_exact_rows_in_back") == "info"
+          and int(chk.get("cut_exact_rows_in_back", 0)) >= 5,
           chk.get("cut_exact_rows_in_back"))
-    check("verify.old_partition_attached_now is False",
-          chk.get("old_partition_attached_now") is False, chk.get("old_partition_attached_now"))
-    check("verify.ok 为 True", vr.get("ok") is True, vr)
     # 父表是全月分区集合（5/6/7/当月），初始化基线 20454 行；
     # 此刻已追加 7 行（6 条复制中 burst + 1 条失败期间）=> 20461
     check("核对时父表总行数=20461（全部分区；6 月段为 17293）",
@@ -278,6 +310,45 @@ def main() -> int:
     check("核对时 6 月两段行数合计=17293",
           int(chk.get("front_rows_now", 0)) + int(chk.get("back_rows_now", 0)) == 17293,
           (chk.get("front_rows_now"), chk.get("back_rows_now")))
+
+    # 8b. 核对期间持续追加：单快照核对必须永远自洽（旧实现偶发 parent != sum）
+    import threading as _th
+    stop_burst = _th.Event()
+    burst_appended = []
+
+    def _append_burst():
+        i = 0
+        while not stop_burst.is_set():
+            i += 1
+            st_b, _ = http("POST", "/api/heartbeats", {
+                "pile_id": 1,
+                "received_at": f"2026-12-07T0{(i % 9) + 1}:{i % 60:02d}:0{i % 9}Z",
+                "payload": {"selftest": run_id, "concurrent_verify": i},
+            })
+            if st_b == 201:
+                burst_appended.append(i)
+            time.sleep(0.01)
+
+    tb = _th.Thread(target=_append_burst, daemon=True)
+    tb.start()
+    verify_mismatch = 0
+    verify_bad_outcome = 0
+    for _ in range(30):
+        st, vr2 = http("GET", f"/api/jobs/{jid}/verify")
+        c2 = {k: v.get("value") for k, v in vr2.get("checks", {}).items()}
+        if c2.get("parent_count") != c2.get("partition_sum"):
+            verify_mismatch += 1
+        if vr2.get("outcome") not in ("pass", "retry"):
+            verify_bad_outcome += 1
+        if vr2.get("outcome") == "diff":
+            check("并发追加期间单快照核对不应报实际差异", False, vr2.get("failed_checks"))
+        time.sleep(0.03)
+    stop_burst.set()
+    tb.join()
+    check("并发追加 30 次单快照核对：父表行数始终=分区合计（0 次跨快照不符）",
+          verify_mismatch == 0, verify_mismatch)
+    check("并发追加期间核对结论只可能是 pass/retry，无 diff",
+          verify_bad_outcome == 0, verify_bad_outcome)
 
     # 9. 切换后总览显示真实边界与角色
     st, ov3 = http("GET", "/api/overview")
@@ -382,8 +453,10 @@ def main() -> int:
         check("DB 断言：脱钩原表完整保留 17293 行（6 月种子+7 条自测）",
               old_n == 17293, old_n)
         pc = cur.execute("SELECT count(*) FROM heartbeat").fetchone()[0]
-        check("DB 断言：父表总数 20463（初始化 20454 + 9 条自测追加，跨全部月分区）",
-              pc == 20463, pc)
+        expected_total = 20454 + 9 + len(burst_appended)
+        check(f"DB 断言：父表总数={expected_total}（初始化 20454 + 9 条流程追加 "
+              f"+ {len(burst_appended)} 条并发核对追加，跨全部月分区）",
+              pc == expected_total, pc)
 
         attached = {r[0] for r in cur.execute(
             "SELECT c.relname FROM pg_inherits i "

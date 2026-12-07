@@ -119,8 +119,12 @@ def get_job(job_id: int):
 
 @app.get("/api/jobs/{job_id}/verify")
 def verify_job(job_id: int):
-    with db.get_conn() as conn:
-        return split.verify_job(conn, job_id)
+    # 核对使用独立短连接 + REPEATABLE READ 只读快照：任务状态、实际挂接关系、
+    # 精确计数与缺行检查全部取自同一份数据库快照；锁竞争时返回 outcome=retry。
+    try:
+        return split.verify_job(job_id)
+    except split.SplitError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------

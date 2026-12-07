@@ -1,5 +1,68 @@
 # 完工报告：充电桩心跳月分区在线拆分工作台
 
+## 〇、本轮修复（核对接口与网页的一致性问题）
+
+### 背景：旧核对接口的两个真实缺陷（均已复现）
+
+1. **仅复制完成、尚未接管时核对会误报通过**：旧 `verify_job` 在
+   `job.status != switched` 时，只要“父表行数=分区合计、无重复 id”就直接
+   `ok=True`，完全不校验原表是否已脱钩、两段是否已挂接。实测在 `created`/
+   `copy_done` 阶段调用均返回 `ok=true`，而此时 `heartbeat_202606` 仍挂接、
+   两段暂存表都还没挂。
+2. **核对期间正常补报被误报为“父表与子分区行数不符”**：旧实现把父表 `count`、
+   各子分区 `count`、系统目录挂接关系分散在**多个独立事务/多个快照**里查询。
+   实测在并发追加线程下连续核对 40 次，有 9 次出现 `parent_count ≠ partition_sum`
+   （父表计数与分区合计取自不同时点）。另外旧逻辑强制要求切点整 `00:00Z` 行数
+   `> 0`，切点无心跳时会被错误判失败。
+
+### 修复内容
+
+- **后端 `app/split.py` 重写核对（`verify_job` / `_verify_in_snapshot`）**：
+  - 独立短连接，在首条查询前 `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+    READ ONLY`；任务状态、系统目录实际挂接关系（`pg_inherits` +
+    `pg_get_expr(relpartbound)`）、父表与各子分区精确 `count`、重复 id、
+    缺行反连接（带 id 样本）、越界、切点探针**全部取自同一快照**，核对期间照常
+    追加也不会跨快照误报。
+  - 结论改为四态 `outcome`：`pass`（原表已脱钩 + 两段均挂接且边界正确 + 全部
+    检查通过）、`not_taken_over`（未接管，明确不给通过）、`retry`（碰上切换/
+    锁竞争/快照失效）、`diff`（真实差异，附失败项与缺行样本）；`ok` 仅在
+    `pass` 时为真。
+  - 核对只取 `ACCESS SHARE`，设 3s `lock_timeout` + 20s `statement_timeout`；
+    捕获 `55P03/57014/40001/40P01` 后快速返回 `retry`，**不把切换阻塞到锁超时**。
+  - 切点整点心跳数改为信息项，**允许为零**，不再作为通过前提。
+- **`app/main.py`**：核对路由改为调用无连接参数的 `verify_job(job_id)`，
+  快照连接在该函数内部独立管理；`SplitError`（如任务不存在 404）正常透传。
+- **网页 `app/static/app.js` + `styles.css`**：核对面板按四态分别渲染
+  （绿=通过 / 琥珀=尚未接管 / 蓝=需要重查 / 红=实际差异），展示快照事务号、
+  隔离级别、超时配置，逐项给出“通过/差异/信息”徽章、实际值与缺行 id 样本；
+  `retry` 态提供“重新核对”按钮。
+- **测试**：`scripts/selftest.py` 升级到 91 项（新增未接管态断言、快照元数据、
+  并发追加 30 次核对零误报等），新增 `scripts/verify_hardening_test.py`（16 项：
+  零切点心跳仍 `pass`、锁竞争 3s 内 `retry` 且不阻塞 DDL、释放后恢复 `pass`）、
+  `scripts/verify_diff_test.py`（10 项：仅从段表删一行而脱钩原表保留 -> 核对报
+  `diff` 并给出缺行 id 样本，从原表补回后恢复 `pass`）。
+- **完整性三方互证（同一快照）**：`父表行数=分区合计`（总量）+ `missing_in_*`
+  （脱钩原表每行都能在段表按 id 找到）+ `*_rows_missing_in_parent`（段表每行都
+  能在父表找到，反向兜底）。开发中曾尝试“段行数=脱钩原表同区间行数”，实测发现
+  切换后经父表的新增只进段表、不进已脱钩原表，该比对会误报，已废弃并改为上述
+  父表口径。
+
+### 本轮实测结果（本机免 Docker，PostgreSQL 15.18 + Python 3.11）
+
+- 复现：旧代码下未接管核对误报 `ok=true`；并发追加 40 次核对 9 次行数不符。
+- 修复后 `scripts/selftest.py`：**91 通过 / 0 失败**（含并发追加下 30 次单快照
+  核对父表行数始终=分区合计、未接管态为 `not_taken_over`）。
+- `scripts/verify_hardening_test.py`：**16 通过 / 0 失败**（零切点 `pass`；
+  ACCESS EXCLUSIVE 持锁时核对约 3s 返回 `outcome=retry, sqlstate=55P03`，
+  未把 DDL 堵到超时；释放锁后重查恢复 `pass`）。
+- `scripts/verify_diff_test.py`：**10 通过 / 0 失败**（段表单侧删行 -> `diff`
+  且缺行样本含被删 id；从脱钩原表补回 -> `pass`）。
+- `scripts/lock_check.py`：**全部通过**（SRE 锁阻塞写入、放锁后写入正常路由）。
+- jsdom（真实 `index.html`/`app.js`）核对面板四态 + 真实 API 集成：
+  **16 通过 / 0 失败**。
+
+---
+
 ## 一、需求对照（做成的功能）
 
 | 需求 | 实现 | 验证 |
@@ -11,10 +74,10 @@
 | 切换时写入可等待，只补拷未迁入行 | 切换事务先 `LOCK TABLE heartbeat IN SHARE ROW EXCLUSIVE MODE`（阻塞 DML、不阻塞 SELECT）；`NOT EXISTS` 反连接按全局 id 补拷，返回精确行数 | `scripts/lock_check.py` 实测持锁时并发写入 2s 超时（55P03）、放锁后成功；一次剧本精确补拷 前 3 / 后 4（含失败期间追加的 1 行） |
 | 两段同时接管，切换前后每条已提交心跳在父表恰好一条 | 单事务内 DETACH 原分区 + ATTACH 两段 + 状态提交，原子可见；父表主键 `(id, received_at)` + 不重叠边界 | `/api/jobs/{id}/verify` 与直连 SQL：父表无重复 id、missing=0、越界=0、父表行数=各分区合计；83 项全过 |
 | 挂接失败仍用原分区读写、可重试 | 切换 DDL 与补拷同事务，失败整体回滚；任务 `switch_failed` 存原始错误；重试重新补拷+挂接（幂等）。UI 提供「故障注入」开关，用错误边界让真实 `ATTACH` 约束校验失败 | 故障尝试后任务 `switch_failed`、错误为真实分区约束校验；原 06 分区仍挂接，失败后追加仍落 `heartbeat_202606`；重试后 `switched` |
-| 网页显示实际分区边界与切换补拷行数 | 右栏分区表直接查 `pg_inherits + pg_get_expr(relpartbound)`，解析 UTC 起止并精确 count，行 title 保留边界原文；任务卡显示初次拷贝 F/B 与切换补拷 F/B；核对面板 16 项 | jsdom 冒烟断言边界/计数/成功文案；API 自测断言边界字符串 |
+| 网页显示实际分区边界与切换补拷行数 | 右栏分区表直接查 `pg_inherits + pg_get_expr(relpartbound)`，解析 UTC 起止并精确 count，行 title 保留边界原文；任务卡显示初次拷贝 F/B 与切换补拷 F/B；核对面板按 pass/尚未接管/需要重查/实际差异四态展示同快照检查项与缺行样本 | jsdom 四态 + 真实 API 集成 16 项通过；API 自测断言边界字符串 |
 | Docker Compose 启动 | `docker-compose.yml`（postgres:16 健康检查 + web 构建，依赖健康后启动，初始化脚本只读挂载，命名卷）；`app/Dockerfile`（python:3.12-slim，锁定依赖，psycopg[binary] 自带 libpq） | YAML 解析通过；锁定依赖在 PyPI 存在且 psycopg-binary 有 cp312 manylinux/musllinux wheel；**本沙箱无 Docker 守护进程，未能实际 `docker compose up`（见第四节）** |
 | 网页可演示复制中追加、挂接失败后重试 | 「复制中追加」两个快捷按钮、故障注入复选框、失败红色面板 + 「重试切换」按钮、一致性核对按钮、1.5s 轮询 | jsdom 加载真实页面与 `app.js`，用 DOM 点击完整跑通该剧本：23/23 通过、0 个脚本错误 |
-| 完工核对与自测 | `scripts/selftest.py`（83 项 HTTP+直连 DB 断言）、`lock_check.py`、重启恢复验证、jsdom UI 冒烟；过程中修复 3 个真实 bug（见第三节） | 见第二节实测记录 |
+| 完工核对与自测 | `scripts/selftest.py`（91 项 HTTP+直连 DB 断言）、`scripts/verify_hardening_test.py`（16 项核对加固）、`lock_check.py`、重启恢复验证、jsdom UI 冒烟；过程中修复多个真实 bug（见第三节与第〇节） | 见第二节与第〇节实测记录 |
 
 ## 二、实测结果（本环境真实执行）
 
@@ -66,13 +129,14 @@ Python 3.11 + 锁定版本依赖（fastapi 0.165.2 / uvicorn 0.55.0 / psycopg 3.
 
 - **未能在本沙箱实际执行 `docker compose up --build`**：环境中没有 `docker`/
   `docker compose` 二进制、没有 Docker 守护进程，当前用户非 root 且无法使用用户
-  命名空间，无法安装/运行容器引擎。Compose 与 Dockerfile 已做静态校验
-  （YAML 可解析、服务/构建/卷/健康检查/挂载路径正确、锁定依赖在 PyPI 存在且
-  cp312 wheel 齐备），并在**相同的 PostgreSQL 16.16 大版本**与**相同的 Python
-  依赖版本**上原生跑通全部 83 项断言与 UI 冒烟；但镜像构建本身（`pip install`
-  层、镜像内启动）需在有 Docker 的环境由 `docker compose up --build` 做最终确认。
-- 未使用真实浏览器做截图/视觉回归；UI 交互由 jsdom DOM 级冒烟覆盖（23 项、
-  0 错误），CSS 布局与移动端响应式未在真实浏览器中目检。
+  命名空间，无法安装/运行容器引擎。本轮在免 root 解压的 **PostgreSQL 15.18** 与
+  锁定版本 Python 依赖（fastapi 0.165.2 / uvicorn 0.55.0 / psycopg 3.3.9）上
+  原生跑通全部 **91 项主自测 + 16 项核对加固 + lock_check + 16 项 jsdom**；
+  Compose 与 Dockerfile 未改动其运行方式（YAML/构建/健康检查维持有效），但镜像
+  构建本身（`pip install` 层、镜像内启动）仍需在有 Docker 的环境由
+  `docker compose up --build` 做最终确认。
+- 未使用真实浏览器做截图/视觉回归；UI 交互由 jsdom DOM 级冒烟覆盖（核对四态与
+  真实 API 集成 16 项、0 错误），CSS 布局与移动端响应式未在真实浏览器中目检。
 - 切换成功后，原月分区表 `heartbeat_202606` 被**完整保留为脱钩表**（有意为之，
   用于回滚/核对/审计，会占用与月分区相同的空间）；“把前段单独归档为文件”
   （如 `pg_dump`/导出后 `DETACH` 前段）只完成了“拆成可独立挂接的分区”这一前提，

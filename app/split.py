@@ -694,101 +694,433 @@ def wait_for_schema(timeout_seconds: int = 90) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 切换后一致性核对
+# 切换后一致性核对（单快照、只读、不阻塞切换）
 # ---------------------------------------------------------------------------
 
-def verify_job(conn, job_id: int) -> dict:
+# 核对自身的等待上限：只拿 AccessShare，绝不持有会阻塞切换的锁；
+# 一旦碰上 DETACH/ATTACH 的 AccessExclusive 或锁竞争，快速放弃并提示重查，
+# 而不是把切换堵到 lock_timeout。
+VERIFY_LOCK_TIMEOUT = os.environ.get("VERIFY_LOCK_TIMEOUT", "3s")
+VERIFY_STATEMENT_TIMEOUT = os.environ.get("VERIFY_STATEMENT_TIMEOUT", "20s")
+
+# 结论四态：
+#   pass            原表已脱钩、两段均已挂接且全部检查通过
+#   not_taken_over  尚未接管（原表仍挂接、两段未挂接；切换完成后再核对）
+#   retry           核对时点碰上切换/锁竞争/快照失效，快照内结果不可用，请重查
+#   diff            已接管但存在实际差异（缺行/越界/计数不符/挂接关系错误等）
+OUTCOME_PASS = "pass"
+OUTCOME_NOT_TAKEN_OVER = "not_taken_over"
+OUTCOME_RETRY = "retry"
+OUTCOME_DIFF = "diff"
+
+# 这些异常都意味着“本次快照不可用”，而不是数据有差异 -> 统一提示重查
+_RETRY_SQLSTATES = {
+    "55P03",  # lock_not_available
+    "57014",  # query_canceled（含 statement_timeout）
+    "40001",  # serialization_failure
+    "40P01",  # deadlock_detected
+}
+
+
+def _check(checks: dict, key: str, label: str, status: str,
+           value=None, detail=None, samples=None) -> None:
+    item = {"label": label, "status": status}
+    if value is not None:
+        item["value"] = value
+    if detail:
+        item["detail"] = detail
+    if samples is not None:
+        item["samples"] = samples
+    checks[key] = item
+
+
+def _attached_partitions_snapshot(conn) -> list[dict]:
+    """同一事务/同一快照内读取父表当前实际挂接关系（系统目录）并精确计数。"""
+    rows = conn.execute(
+        """
+        SELECT c.relname AS name, n.nspname AS schema_name,
+               pg_get_expr(c.relpartbound, c.oid) AS bound_expr
+        FROM pg_inherits i
+        JOIN pg_class p ON p.oid = i.inhparent
+        JOIN pg_class c ON c.oid = i.inhrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE p.relname = %s AND n.nspname = %s
+        ORDER BY c.relname
+        """,
+        (PARENT_TABLE, PARENT_SCHEMA),
+    ).fetchall()
+    parts = []
+    for r in rows:
+        bounds = parse_bound_expr(r["bound_expr"])
+        cnt = conn.execute(
+            SQL("SELECT count(*) AS n FROM {}").format(qrel(r["schema_name"], r["name"]))
+        ).fetchone()["n"]
+        parts.append({
+            "name": r["name"],
+            "schema": r["schema_name"],
+            "bound_expr": r["bound_expr"],
+            "from_utc": bounds[0] if bounds else None,
+            "to_utc": bounds[1] if bounds else None,
+            "rows": int(cnt),
+        })
+    return parts
+
+
+def _missing_samples(conn, old_name: str, dst_name: str, t_lo, t_hi, limit: int = 5):
+    """返回 (缺行数, 样本列表)；全部在调用方的同一快照事务内执行。"""
+    total = conn.execute(
+        SQL(
+            "SELECT count(*) AS n FROM {old} o "
+            "WHERE o.received_at >= %s AND o.received_at < %s "
+            "  AND NOT EXISTS (SELECT 1 FROM {dst} d WHERE d.id = o.id)"
+        ).format(old=q(old_name), dst=q(dst_name)),
+        (t_lo, t_hi),
+    ).fetchone()["n"]
+    samples = []
+    if int(total) > 0:
+        sample_rows = conn.execute(
+            SQL(
+                "SELECT o.id AS id, o.received_at AS received_at FROM {old} o "
+                "WHERE o.received_at >= %s AND o.received_at < %s "
+                "  AND NOT EXISTS (SELECT 1 FROM {dst} d WHERE d.id = o.id) "
+                "ORDER BY o.id LIMIT %s"
+            ).format(old=q(old_name), dst=q(dst_name)),
+            (t_lo, t_hi, limit),
+        ).fetchall()
+        samples = [{"id": int(r["id"]), "received_at": iso(r["received_at"])}
+                   for r in sample_rows]
+    return int(total), samples
+
+
+def _extra_rows_samples(conn, seg_name: str, t_lo, t_hi, limit: int = 5):
+    """段表中存在、但父表按 id 找不到的行（反向完整性），返回 (数量, 样本)。
+
+    与 _missing_samples 的 old->segment 方向互补：若某行从段表与脱钩原表中
+    同时丢失，old->segment 看不出差异，但 segment 行数会少于父表，此检查兜底。
+    """
+    total = conn.execute(
+        SQL(
+            "SELECT count(*) AS n FROM {seg} s "
+            "WHERE s.received_at >= %s AND s.received_at < %s "
+            "  AND NOT EXISTS (SELECT 1 FROM {par} h WHERE h.id = s.id)"
+        ).format(seg=q(seg_name), par=qrel(PARENT_SCHEMA, PARENT_TABLE)),
+        (t_lo, t_hi),
+    ).fetchone()["n"]
+    samples = []
+    if int(total) > 0:
+        sample_rows = conn.execute(
+            SQL(
+                "SELECT s.id AS id, s.received_at AS received_at FROM {seg} s "
+                "WHERE s.received_at >= %s AND s.received_at < %s "
+                "  AND NOT EXISTS (SELECT 1 FROM {par} h WHERE h.id = s.id) "
+                "ORDER BY s.id LIMIT %s"
+            ).format(seg=q(seg_name), par=qrel(PARENT_SCHEMA, PARENT_TABLE)),
+            (t_lo, t_hi, limit),
+        ).fetchall()
+        samples = [{"id": int(r["id"]), "received_at": iso(r["received_at"])}
+                   for r in sample_rows]
+    return int(total), samples
+
+
+def _verify_in_snapshot(conn, job_id: int) -> dict:
+    # 必须在事务的第一条查询语句前设定隔离级别；前面只允许 SET GUC。
+    conn.execute(SQL("SET lock_timeout = {}").format(Literal(VERIFY_LOCK_TIMEOUT)))
+    conn.execute(SQL("SET statement_timeout = {}").format(Literal(VERIFY_STATEMENT_TIMEOUT)))
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+
+    snap = conn.execute(
+        "SELECT pg_current_xact_id() AS xid, now() AS taken_at, "
+        "current_setting('transaction_isolation') AS isolation_level, "
+        "current_setting('lock_timeout') AS lock_timeout, "
+        "current_setting('statement_timeout') AS statement_timeout"
+    ).fetchone()
+
     job = get_job_raw(conn, job_id)
     jd = job_to_dict(job)
-    result = {"job": jd, "checks": {}}
+    checks: dict[str, dict] = {}
+    status = job["status"]
+    switched = status == "switched"
 
-    parent_count = table_count(conn, PARENT_SCHEMA, PARENT_TABLE)
-    parts = list_partitions(conn)
-    partition_sum = sum(p["rows"] for p in parts)
-    result["checks"]["parent_count"] = parent_count
-    result["checks"]["partition_sum"] = partition_sum
-    result["checks"]["parent_equals_partition_sum"] = parent_count == partition_sum
-
-    result["checks"]["duplicate_ids_in_parent"] = int(conn.execute(
-        "SELECT count(*) AS n FROM (SELECT id FROM heartbeat GROUP BY id HAVING count(*) > 1) t"
-    ).fetchone()["n"])
-
+    # --- 挂接关系：全部取自本快照的系统目录 ---
+    attached = _attached_partitions_snapshot(conn)
+    attached_names = {p["name"] for p in attached}
+    old_attached = job["old_partition"] in attached_names
+    front_attached = job["front_name"] in attached_names
+    back_attached = job["back_name"] in attached_names
     old_exists = table_exists(conn, PARENT_SCHEMA, job["old_partition"])
-    result["checks"]["old_partition_attached_now"] = any(
-        p["name"] == job["old_partition"] for p in parts
-    )
-    result["checks"]["old_table_exists_detached"] = old_exists
+    front_exists = table_exists(conn, PARENT_SCHEMA, job["front_name"])
+    back_exists = table_exists(conn, PARENT_SCHEMA, job["back_name"])
+
+    # --- 精确计数：父表与各子分区 count 均在同一 RR 快照内，追加不会造成跨快照不符 ---
+    parent_count = table_count(conn, PARENT_SCHEMA, PARENT_TABLE)
+    partition_sum = sum(p["rows"] for p in attached)
+    count_consistent = parent_count == partition_sum
+
+    dup_rows = conn.execute(
+        "SELECT id, count(*) AS n FROM heartbeat GROUP BY id HAVING count(*) > 1 "
+        "ORDER BY id LIMIT 5"
+    ).fetchall()
+    duplicate_total = int(conn.execute(
+        "SELECT count(*) AS n FROM "
+        "(SELECT 1 FROM heartbeat GROUP BY id HAVING count(*) > 1) t"
+    ).fetchone()["n"])
+    dup_samples = [{"id": int(r["id"]), "occurrences": int(r["n"])} for r in dup_rows]
+
+    _check(checks, "job_status", "任务状态（split_job.status，同一快照）", "info",
+           value=status, detail=jd.get("updated_at"))
+    _check(checks, "parent_count", "父表 heartbeat 总行数（快照内精确计数）", "info",
+           value=parent_count)
+    _check(checks, "partition_sum",
+           "父表当前各子分区行数合计（系统目录挂接关系，同一快照）", "info",
+           value=partition_sum)
+    _check(checks, "parent_equals_partition_sum",
+           "父表行数 = 已挂接分区合计（快照内比对，不受并发追加影响）",
+           "pass" if count_consistent else "fail",
+           value=count_consistent,
+           detail=None if count_consistent else
+           f"父表 {parent_count} 行 vs 分区合计 {partition_sum} 行（同一快照内不应出现）")
+    _check(checks, "duplicate_ids_in_parent", "父表重复 id（应为 0）",
+           "pass" if duplicate_total == 0 else "fail",
+           value=duplicate_total, samples=dup_samples)
+
+    # 原表挂接状态：切换前“仍挂接”是预期，切换后必须已脱钩
+    if switched:
+        _check(checks, "old_partition_attached",
+               "原月分区已从父表脱钩（系统目录中不再挂接）",
+               "pass" if not old_attached else "fail",
+               value=old_attached)
+        _check(checks, "old_table_exists",
+               "脱钩后的原月分区表仍完整保留（用于回滚/归档核对）",
+               "pass" if old_exists else "fail",
+               value=old_exists,
+               detail=None if old_exists else "原表不存在，无法逐行核对缺行")
+    else:
+        _check(checks, "old_partition_attached",
+               "原月分区此刻仍挂接在父表（尚未切换，属预期状态）",
+               "info", value=old_attached)
+        _check(checks, "old_table_exists", "原月分区表存在", "info", value=old_exists)
     if old_exists:
-        result["checks"]["old_table_rows"] = table_count(
-            conn, PARENT_SCHEMA, job["old_partition"]
+        _check(checks, "old_table_rows", "原表行数（快照内精确计数）", "info",
+               value=table_count(conn, PARENT_SCHEMA, job["old_partition"]))
+
+    # 两段挂接与边界（边界直接读系统目录表达式，与任务记录比对）
+    def _bound_check(key, label, seg_name, seg_attached, expect_lo, expect_hi):
+        if not seg_attached:
+            _check(checks, key, label,
+                   "info" if not switched else "fail",
+                   value=False, detail="未挂接" + ("（尚未切换，属预期）" if not switched else ""))
+            return
+        part = next((p for p in attached if p["name"] == seg_name), None)
+        ok_bounds = (
+            part is not None and part["from_utc"] == expect_lo
+            and part["to_utc"] == expect_hi
         )
+        _check(checks, key, label,
+               "pass" if ok_bounds else "fail",
+               value=True,
+               detail=(part["bound_expr"] if part else None)
+                      if ok_bounds else
+                      f"实际边界 [{iso(part['from_utc']) if part else None}, "
+                      f"{iso(part['to_utc']) if part else None})，"
+                      f"应为 [{iso(expect_lo)}, {iso(expect_hi)})")
 
-    if job["status"] == "switched":
-        miss_f = conn.execute(
-            SQL(
-                "SELECT count(*) AS n FROM {old} o "
-                "WHERE o.received_at >= %s AND o.received_at < %s "
-                "  AND NOT EXISTS (SELECT 1 FROM {dst} d WHERE d.id = o.id)"
-            ).format(old=q(job["old_partition"]), dst=q(job["front_name"])),
-            (job["month_start"], job["cut_at"]),
-        ).fetchone()["n"]
-        miss_b = conn.execute(
-            SQL(
-                "SELECT count(*) AS n FROM {old} o "
-                "WHERE o.received_at >= %s AND o.received_at < %s "
-                "  AND NOT EXISTS (SELECT 1 FROM {dst} d WHERE d.id = o.id)"
-            ).format(old=q(job["old_partition"]), dst=q(job["back_name"])),
-            (job["cut_at"], job["month_end"]),
-        ).fetchone()["n"]
-        result["checks"]["missing_in_front"] = int(miss_f)
-        result["checks"]["missing_in_back"] = int(miss_b)
+    _check(checks, "front_attached",
+           f"前段 {job['front_name']} 已挂接父表",
+           ("pass" if front_attached else "fail") if switched
+           else ("info" if not front_attached else "fail"),
+           value=front_attached,
+           detail=None if (switched == front_attached) else
+           ("未挂接（尚未切换，属预期）" if not switched else "切换已完成但前段未挂接"))
+    _check(checks, "back_attached",
+           f"后段 {job['back_name']} 已挂接父表",
+           ("pass" if back_attached else "fail") if switched
+           else ("info" if not back_attached else "fail"),
+           value=back_attached,
+           detail=None if (switched == back_attached) else
+           ("未挂接（尚未切换，属预期）" if not switched else "切换已完成但后段未挂接"))
+    _bound_check("front_bounds_correct",
+                 "前段挂接边界 = [月初, 切点)（系统目录表达式）",
+                 job["front_name"], front_attached,
+                 job["month_start"], job["cut_at"])
+    _bound_check("back_bounds_correct",
+                 "后段挂接边界 = [切点, 下月初)（系统目录表达式）",
+                 job["back_name"], back_attached,
+                 job["cut_at"], job["month_end"])
 
-        result["checks"]["front_bound_violations"] = int(conn.execute(
+    # --- 缺行 / 越界 / 切点探针：原表与段表都存在时才可逐行核对 ---
+    can_row_check = old_exists and front_exists and back_exists
+    if can_row_check:
+        miss_f, samp_f = _missing_samples(
+            conn, job["old_partition"], job["front_name"],
+            job["month_start"], job["cut_at"])
+        miss_b, samp_b = _missing_samples(
+            conn, job["old_partition"], job["back_name"],
+            job["cut_at"], job["month_end"])
+        # 切换前暂存表可能还在复制，缺行是进行中的正常现象 -> info；切换后必须为 0
+        row_status = "pass" if switched else "info"
+        _check(checks, "missing_in_front",
+               "原表前段区间中未迁入前段的行（切换后应为 0）",
+               row_status if (not switched or miss_f == 0) else "fail",
+               value=miss_f, samples=samp_f,
+               detail=None if switched or miss_f == 0 else "复制/补拷进行中，暂存表尚未补齐属预期")
+        _check(checks, "missing_in_back",
+               "原表后段区间中未迁入后段的行（切换后应为 0）",
+               row_status if (not switched or miss_b == 0) else "fail",
+               value=miss_b, samples=samp_b,
+               detail=None if switched or miss_b == 0 else "复制/补拷进行中，暂存表尚未补齐属预期")
+
+        viol_f = int(conn.execute(
             SQL("SELECT count(*) AS n FROM {dst} "
                 "WHERE received_at < %s OR received_at >= %s")
             .format(dst=q(job["front_name"])),
             (job["month_start"], job["cut_at"]),
         ).fetchone()["n"])
-        result["checks"]["back_bound_violations"] = int(conn.execute(
+        viol_b = int(conn.execute(
             SQL("SELECT count(*) AS n FROM {dst} "
                 "WHERE received_at < %s OR received_at >= %s")
             .format(dst=q(job["back_name"])),
             (job["cut_at"], job["month_end"]),
         ).fetchone()["n"])
-        result["checks"]["cut_exact_rows_in_back"] = int(conn.execute(
+        _check(checks, "front_bound_violations", "前段越界行（应为 0）",
+               row_status if (not switched or viol_f == 0) else "fail", value=viol_f)
+        _check(checks, "back_bound_violations", "后段越界行（应为 0）",
+               row_status if (not switched or viol_b == 0) else "fail", value=viol_b)
+
+        # 反向核对：段表里的每一行都必须能在父表中按 id 找到（捕获“段表与脱钩原表
+        # 同时丢行”这类单看 old->segment 反连接发现不了的真实差异）
+        orphan_f, orphan_f_samp = _extra_rows_samples(
+            conn, job["front_name"], job["month_start"], job["cut_at"])
+        orphan_b, orphan_b_samp = _extra_rows_samples(
+            conn, job["back_name"], job["cut_at"], job["month_end"])
+        _check(checks, "front_rows_missing_in_parent",
+               "前段有而父表缺失的行（应为 0，双向完整性）",
+               row_status if (not switched or orphan_f == 0) else "fail",
+               value=orphan_f, samples=orphan_f_samp)
+        _check(checks, "back_rows_missing_in_parent",
+               "后段有而父表缺失的行（应为 0，双向完整性）",
+               row_status if (not switched or orphan_b == 0) else "fail",
+               value=orphan_b, samples=orphan_b_samp)
+
+        cut_back = int(conn.execute(
             SQL("SELECT count(*) AS n FROM {dst} WHERE received_at = %s")
             .format(dst=q(job["back_name"])),
             (job["cut_at"],),
         ).fetchone()["n"])
-        result["checks"]["cut_exact_rows_in_front"] = int(conn.execute(
+        cut_front = int(conn.execute(
             SQL("SELECT count(*) AS n FROM {dst} WHERE received_at = %s")
             .format(dst=q(job["front_name"])),
             (job["cut_at"],),
         ).fetchone()["n"])
+        # 切点整点心跳数允许为零：始终是 info，绝不作为失败项
+        _check(checks, "cut_exact_rows_in_back",
+               "恰好落在切点 00:00Z 且归后段的行数（允许为 0）", "info",
+               value=cut_back,
+               detail="切点整点可以没有心跳，不影响通过结论" if cut_back == 0 else None)
+        _check(checks, "cut_exact_rows_in_front",
+               "恰好落在切点 00:00Z 却误入前段的行数（应为 0）",
+               row_status if (not switched or cut_front == 0) else "fail",
+               value=cut_front)
 
-        # 最终两段行数（与任务计数对照）
-        result["checks"]["front_rows_now"] = table_count(
-            conn, PARENT_SCHEMA, job["front_name"])
-        result["checks"]["back_rows_now"] = table_count(
-            conn, PARENT_SCHEMA, job["back_name"])
+        _check(checks, "front_rows_now", "前段当前行数（快照内精确计数）", "info",
+               value=table_count(conn, PARENT_SCHEMA, job["front_name"]))
+        _check(checks, "back_rows_now", "后段当前行数（快照内精确计数，含切换后新增）", "info",
+               value=table_count(conn, PARENT_SCHEMA, job["back_name"]))
+        # 说明：不能拿段表行数与脱钩原表同区间直接比对——切换后经父表的新增心跳
+        # 只进段表、不进已脱钩的原表，段行数天然可能大于原表。完整性由
+        # parent_equals_partition_sum（总量）+ *_rows_missing_in_parent（逐行）+
+        # missing_in_*（原表每一行都在段中）三方在同一快照内共同保证。
+    else:
+        _check(checks, "row_checks_skipped",
+               "逐行缺行/越界核对已跳过（原表或段表不存在）", "info",
+               value={"old_exists": old_exists,
+                      "front_exists": front_exists, "back_exists": back_exists})
 
-    result["ok"] = _verify_ok(job, result["checks"])
-    return result
+    # --- 汇总结论 ---
+    hard_fail_keys = ["parent_equals_partition_sum", "duplicate_ids_in_parent"]
+    if switched:
+        hard_fail_keys += [
+            "old_partition_attached", "old_table_exists",
+            "front_attached", "back_attached",
+            "front_bounds_correct", "back_bounds_correct",
+        ]
+        if can_row_check:
+            hard_fail_keys += [
+                "missing_in_front", "missing_in_back",
+                "front_bound_violations", "back_bound_violations",
+                "front_rows_missing_in_parent", "back_rows_missing_in_parent",
+                "cut_exact_rows_in_front",
+            ]
+    else:
+        # 未接管时，挂接关系若呈现“已切换”的局部状态也算异常（正常不会读到，DETACH/ATTACH 同事务）
+        if old_attached is False or front_attached or back_attached:
+            hard_fail_keys += ["old_partition_attached", "front_attached", "back_attached"]
+
+    failed = [k for k in hard_fail_keys if checks.get(k, {}).get("status") == "fail"]
+    if switched and not failed:
+        outcome = OUTCOME_PASS
+        summary = ("核对通过：原月分区已脱钩保留，前/后两段均已按正确边界挂接；"
+                   "同一快照内父表行数与分区合计一致、无重复 id、无缺行与越界。")
+    elif not switched and not failed:
+        outcome = OUTCOME_NOT_TAKEN_OVER
+        summary = ("尚未接管：原月分区仍挂接父表、前/后两段尚未挂接，"
+                   "当前父表计数与挂接关系自洽；请在切换完成后重新核对。")
+    else:
+        outcome = OUTCOME_DIFF
+        summary = "发现实际差异，失败项：" + "、".join(
+            checks[k]["label"] for k in failed)
+
+    return {
+        "outcome": outcome,
+        "ok": outcome == OUTCOME_PASS,
+        "summary": summary,
+        "failed_checks": failed,
+        "snapshot": {
+            "xid": str(snap["xid"]),
+            "taken_at": iso(snap["taken_at"]),
+            "isolation_level": snap["isolation_level"],
+            "lock_timeout": snap["lock_timeout"],
+            "statement_timeout": snap["statement_timeout"],
+        },
+        "job": jd,
+        "checks": checks,
+    }
 
 
-def _verify_ok(job: dict, chk: dict) -> bool:
-    if chk.get("duplicate_ids_in_parent", 1) != 0:
-        return False
-    if not chk.get("parent_equals_partition_sum", False):
-        return False
-    if job["status"] != "switched":
-        return True
-    return (
-        chk.get("missing_in_front", 1) == 0
-        and chk.get("missing_in_back", 1) == 0
-        and chk.get("front_bound_violations", 1) == 0
-        and chk.get("back_bound_violations", 1) == 0
-        and chk.get("cut_exact_rows_in_front", 1) == 0
-        and chk.get("cut_exact_rows_in_back", 0) > 0
-        and chk.get("old_partition_attached_now", True) is False
-    )
+def verify_job(job_id: int) -> dict:
+    """对外核对入口：独立短连接 + RR 只读快照；锁竞争时返回 retry 结论而非报错。"""
+    conn = db.open_conn()
+    try:
+        try:
+            return _verify_in_snapshot(conn, job_id)
+        except psycopg.Error as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate in _RETRY_SQLSTATES or isinstance(
+                exc, (psycopg.errors.LockNotAvailable,
+                      psycopg.errors.QueryCanceled,
+                      psycopg.errors.SerializationFailure,
+                      psycopg.errors.DeadlockDetected)
+            ):
+                conn.rollback()
+                log.warning("verify job %s snapshot unavailable (%s): %s",
+                            job_id, sqlstate, error_text(exc))
+                # 用一条新的短事务把任务状态带回，供页面判断“切换中重查”
+                job_brief = None
+                try:
+                    job_brief = get_job(conn, job_id)
+                    conn.commit()
+                except Exception:  # noqa: BLE001
+                    conn.rollback()
+                return {
+                    "outcome": OUTCOME_RETRY,
+                    "ok": False,
+                    "summary": ("核对时点碰上切换或锁竞争，本次快照不可用；"
+                                "锁等待已快速放弃，不会阻塞切换，请稍后重查。"),
+                    "failed_checks": [],
+                    "retry": {"reason": error_text(exc), "sqlstate": sqlstate},
+                    "snapshot": None,
+                    "job": job_brief,
+                    "checks": {},
+                }
+            raise
+    finally:
+        conn.close()
