@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>充电桩心跳月分区拆分工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">⚡</span>
+    <div>
+      <h1>充电桩心跳 · 月分区拆分工作台</h1>
+      <p class="sub">PostgreSQL 声明式分区在线拆分 ｜ 切点当天归后段 ｜ 复制中可经父表追加/查询 ｜ 挂接失败自动回滚可重试</p>
+    </div>
+  </div>
+  <div class="health" id="healthBox">
+    <span class="dot dot-unknown" id="healthDot"></span>
+    <span id="healthText">连接中…</span>
+    <button class="btn btn-ghost btn-sm" id="btnRefresh" type="button">刷新</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- 左列：拆分操作 + 任务状态 -->
+  <section class="col col-main">
+    <div class="card">
+      <div class="card-head">
+        <h2>① 选择月分区与 UTC 切点</h2>
+        <span class="tag tag-info">库管操作</span>
+      </div>
+      <div class="card-body">
+        <div class="form-grid">
+          <label class="field">
+            <span>目标月分区（父表当前子分区）</span>
+            <select id="partSelect"></select>
+          </label>
+          <label class="field">
+            <span>切点日期（UTC）</span>
+            <input type="date" id="cutDate" />
+          </label>
+        </div>
+        <p class="hint" id="cutHint">请先选择分区。</p>
+        <div class="bound-preview" id="boundPreview"></div>
+        <div class="actions">
+          <button class="btn btn-primary" id="btnCreate" type="button">创建任务并开始复制</button>
+          <span class="msg" id="createMsg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="jobCard" hidden>
+      <div class="card-head">
+        <h2>② 拆分任务 <span class="job-id" id="jobTitle"></span></h2>
+        <span class="badge" id="jobStatusBadge">—</span>
+      </div>
+      <div class="card-body">
+        <ol class="stepper" id="stepper">
+          <li data-step="created"><b>建任务</b></li>
+          <li data-step="copying"><b>批量复制</b><small>原分区 → 两段暂存表</small></li>
+          <li data-step="copy_done"><b>复制完成</b></li>
+          <li data-step="switching"><b>切换接管</b><small>补拷增量 + 原子挂接</small></li>
+          <li data-step="switched"><b>已拆分</b></li>
+        </ol>
+
+        <div class="demo-banner" id="copyBanner" hidden>
+          <b>🟢 复制进行中：</b>现在追加的心跳仍通过父表写入原月分区、查询也走父表；
+          切换时只会把尚未迁入的行补拷到新两段。可使用下方「③ 心跳追加」或快捷按钮制造复制中写入。
+        </div>
+
+        <div class="counts-grid">
+          <div class="count-box">
+            <span class="count-label">原分区行数（复制开始时）</span>
+            <strong id="cntSource">—</strong>
+          </div>
+          <div class="count-box front">
+            <span class="count-label">初次复制 · 前段</span>
+            <strong id="cntCopiedFront">—</strong>
+          </div>
+          <div class="count-box back">
+            <span class="count-label">初次复制 · 后段</span>
+            <strong id="cntCopiedBack">—</strong>
+          </div>
+          <div class="count-box catch">
+            <span class="count-label">切换补拷 · 前段 / 后段</span>
+            <strong><span id="cntCatchFront">—</span> / <span id="cntCatchBack">—</span></strong>
+          </div>
+        </div>
+
+        <div class="progress-wrap" id="progressWrap" hidden>
+          <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
+          <span class="progress-text" id="progressText"></span>
+        </div>
+
+        <div class="switch-panel" id="switchPanel">
+          <label class="check-line">
+            <input type="checkbox" id="faultCheck" />
+            <span>故障注入：本次切换故意用错误边界挂接前段，让 <code>ATTACH PARTITION</code> 真实失败并回滚</span>
+          </label>
+          <div class="actions">
+            <button class="btn btn-warn" id="btnSwitchFault" type="button">执行切换（按上方选项）</button>
+            <button class="btn btn-primary" id="btnSwitch" type="button" hidden>执行正常切换</button>
+            <button class="btn btn-success" id="btnRetry" type="button" hidden>重试切换（正常挂接）</button>
+            <button class="btn btn-ghost" id="btnVerify" type="button">运行一致性核对</button>
+          </div>
+        </div>
+
+        <div class="alert alert-error" id="switchError" hidden>
+          <b>切换失败，事务已回滚 —— 原分区仍在父表下正常读写。</b>
+          <pre id="switchErrorText"></pre>
+        </div>
+        <div class="alert alert-success" id="switchSuccess" hidden>
+          <b>✅ 两段已同时接管。</b>
+          <span id="switchSuccessText"></span>
+        </div>
+        <div class="alert alert-info" id="copyError" hidden>
+          <b>复制阶段出错：</b><pre id="copyErrorText"></pre>
+          <button class="btn btn-sm btn-primary" id="btnRetryCopy" type="button">重试复制（幂等）</button>
+        </div>
+
+        <div id="verifyBox" class="verify-box" hidden></div>
+      </div>
+    </div>
+
+    <!-- 心跳追加 -->
+    <div class="card">
+      <div class="card-head">
+        <h2>③ 心跳追加（始终经父表 <code>heartbeat</code>）</h2>
+        <span class="tag tag-ok">复制中 / 切换中 / 切换后均可写</span>
+      </div>
+      <div class="card-body">
+        <form id="appendForm" class="form-grid">
+          <label class="field">
+            <span>充电桩</span>
+            <select id="appendPile"></select>
+          </label>
+          <label class="field">
+            <span>上报时间（UTC ISO，naive 按 UTC）</span>
+            <input type="text" id="appendTime" value="2026-06-15T12:00:00Z" spellcheck="false" />
+          </label>
+          <label class="field field-narrow">
+            <span>状态</span>
+            <select id="appendStatus">
+              <option value="1">1 在线</option>
+              <option value="0">0 离线</option>
+            </select>
+          </label>
+          <label class="field field-narrow">
+            <span>电压 V（可选）</span>
+            <input type="number" step="0.01" id="appendVoltage" placeholder="398.20" />
+          </label>
+          <div class="field field-action">
+            <button class="btn btn-primary" type="submit">追加一条心跳</button>
+          </div>
+        </form>
+        <div class="actions demo-actions">
+          <button class="btn btn-outline" id="btnDemoFront" type="button">⚡ 复制中追加 3 条（切点前 → 应入前段补拷）</button>
+          <button class="btn btn-outline" id="btnDemoBack" type="button">⚡ 复制中追加 3 条（含切点 00:00 → 后段）</button>
+          <button class="btn btn-ghost btn-sm" id="btnFillCutTime" type="button">时间填为当前切点 12:00Z</button>
+        </div>
+        <div class="msg" id="appendResult"></div>
+      </div>
+    </div>
+
+    <!-- 查询 -->
+    <div class="card">
+      <div class="card-head">
+        <h2>④ 经父表查询心跳</h2>
+        <span class="tag tag-info">跨两段 / 跨月分区透明查询</span>
+      </div>
+      <div class="card-body">
+        <form id="queryForm" class="form-grid">
+          <label class="field">
+            <span>充电桩</span>
+            <select id="queryPile"><option value="">全部桩</option></select>
+          </label>
+          <label class="field">
+            <span>起始 UTC（可选）</span>
+            <input type="text" id="queryStart" placeholder="2026-06-01T00:00:00Z" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>结束 UTC（可选，不含）</span>
+            <input type="text" id="queryEnd" placeholder="2026-07-01T00:00:00Z" spellcheck="false" />
+          </label>
+          <label class="field field-narrow">
+            <span>条数</span>
+            <input type="number" id="queryLimit" value="50" min="1" max="500" />
+          </label>
+          <div class="field field-action">
+            <button class="btn btn-primary" type="submit">查询</button>
+          </div>
+        </form>
+        <div class="table-wrap">
+          <table class="data-table" id="queryTable">
+            <thead>
+              <tr><th>ID</th><th>桩号</th><th>上报时间 (UTC)</th><th>状态</th><th>功率 kW</th><th>实际落位分区</th></tr>
+            </thead>
+            <tbody id="queryBody">
+              <tr><td colspan="6" class="empty">点击“查询”加载最近心跳</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="msg" id="queryMeta"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 右列：实际边界 + 任务历史 + 活动 -->
+  <aside class="col col-side">
+    <div class="card">
+      <div class="card-head">
+        <h2>实际分区边界（系统目录）</h2>
+        <button class="btn btn-ghost btn-sm" id="btnRefresh2" type="button">刷新</button>
+      </div>
+      <div class="card-body">
+        <div class="table-wrap">
+          <table class="data-table compact" id="partTable">
+            <thead>
+              <tr><th>分区</th><th>角色</th><th>起 (UTC，含)</th><th>止 (UTC，不含)</th><th>行数</th></tr>
+            </thead>
+            <tbody id="partBody"></tbody>
+          </table>
+        </div>
+        <h3 class="side-title">脱钩保留的原分区</h3>
+        <div id="orphanBox" class="orphan-list"><span class="muted">暂无</span></div>
+        <h3 class="side-title">未挂接暂存表</h3>
+        <div id="stagingBox" class="orphan-list"><span class="muted">暂无</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>拆分任务历史</h2></div>
+      <div class="card-body">
+        <div class="table-wrap">
+          <table class="data-table compact" id="jobsTable">
+            <thead>
+              <tr><th>#</th><th>原分区 / 切点</th><th>状态</th><th>拷 F/B</th><th>补 F/B</th></tr>
+            </thead>
+            <tbody id="jobsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>操作活动</h2></div>
+      <div class="card-body">
+        <ul class="activity" id="activity"></ul>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<footer class="footer">
+  <span>演示库：PostgreSQL 声明式 RANGE 分区 ｜ 后端 FastAPI + psycopg ｜ 部署：<code>docker compose up --build</code></span>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

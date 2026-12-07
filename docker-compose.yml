@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:16
+    container_name: hb-split-db
+    environment:
+      POSTGRES_USER: hb
+      POSTGRES_PASSWORD: hbpass_demo
+      POSTGRES_DB: heartbeat_demo
+      TZ: UTC
+    ports:
+      # 方便从宿主机用 psql / 自检脚本直连核对；不需要可删除
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # 仅在数据卷首次初始化时执行
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hb -d heartbeat_demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: hb-split-web
+    environment:
+      DATABASE_URL: postgresql://hb:hbpass_demo@db:5432/heartbeat_demo
+      PARENT_SCHEMA: public
+      PARENT_TABLE: heartbeat
+      # 复制分批与批间停顿：让“复制中追加”的演示窗口稳定可见
+      COPY_BATCH_ROWS: "2000"
+      COPY_BATCH_SLEEP: "0.35"
+      TZ: UTC
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+    name: hb-split-pgdata
